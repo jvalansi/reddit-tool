@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Reddit tool — post and monitor via Reddit API using a browser-extracted token_v2 JWT.
-No API key approval needed. Token lasts ~24h; refresh by re-exporting from browser.
+Reddit tool. Reading (search, get-comments, get-post) goes through the logged-in browser (reddit_browser.py).
+Posting still uses the Reddit API with a browser-extracted token_v2 JWT through REDDIT_PROXY_URL.
 
 Usage:
+  python reddit_playwright.py search --query Q [--subreddits a,b] [--limit N] [--sort relevance|hot|new|top|comments]
   python reddit_playwright.py post --subreddit NAME --title TITLE --body TEXT
   python reddit_playwright.py get-comments --post-id ID [--limit N]
   python reddit_playwright.py get-post --post-id ID
@@ -54,27 +55,14 @@ def api(method, path, data=None):
 
 
 def cmd_search(args):
-    if not TOKEN:
-        print(json.dumps({"error": "REDDIT_TOKEN_V2 not set."}))
-        sys.exit(1)
-
-    subreddits = [s.strip().lstrip("r/") for s in args.subreddits.split(",")] if args.subreddits else ["all"]
+    """Through the logged-in browser: the OAuth API below needs the Webshare proxy, which no longer works."""
+    import reddit_browser
+    subreddits = [s.strip().removeprefix("r/") for s in args.subreddits.split(",")] if args.subreddits else ["all"]
+    subreddits = [None if s.lower() == "all" else s for s in subreddits]  # None: all of Reddit
     results = []
-
-    for sub in subreddits:
-        after = ""
-        while len(results) < args.limit:
-            path = f"/r/{sub}/search" if sub != "all" else "/search"
-            params = f"q={urllib.parse.quote(args.query)}&sort={args.sort}&restrict_sr=1&limit=25"
-            if after:
-                params += f"&after={after}"
-            data = api("GET", f"{path}?{params}")
-            children = data.get("data", {}).get("children", [])
-            if not children:
-                break
-            for child in children:
-                if len(results) >= args.limit:
-                    break
+    with reddit_browser.Session() as session:
+        for sub in subreddits:
+            for child in session.search(sub, args.query, args.limit - len(results), sort=args.sort):
                 d = child["data"]
                 results.append({
                     "id": d["id"],
@@ -86,11 +74,15 @@ def cmd_search(args):
                     "selftext": d.get("selftext", "")[:500],
                     "created_utc": int(d["created_utc"]),
                 })
-            after = data.get("data", {}).get("after") or ""
-            if not after:
+            if len(results) >= args.limit:
                 break
-
     print(json.dumps(results, indent=2, ensure_ascii=False))
+
+
+def _thread(post_id, limit):
+    import reddit_browser
+    with reddit_browser.Session() as session:
+        return session.get_json(f"/comments/{post_id}.json?limit={limit}")
 
 
 def cmd_post(args):
@@ -171,7 +163,7 @@ def cmd_post(args):
 
 
 def cmd_get_comments(args):
-    data = api("GET", f"/comments/{args.post_id}?limit={args.limit}")
+    data = _thread(args.post_id, args.limit)
     comments = []
     for c in data[1]["data"]["children"]:
         if c["kind"] == "t1":
@@ -187,7 +179,7 @@ def cmd_get_comments(args):
 
 
 def cmd_get_post(args):
-    data = api("GET", f"/comments/{args.post_id}")
+    data = _thread(args.post_id, 1)
     d = data[0]["data"]["children"][0]["data"]
     print(json.dumps({
         "id": d["id"],
@@ -208,7 +200,7 @@ def main():
     p_search.add_argument("--query", required=True)
     p_search.add_argument("--subreddits")
     p_search.add_argument("--limit", type=int, default=10)
-    p_search.add_argument("--sort", default="relevance", choices=["relevance", "hot", "new", "top"])
+    p_search.add_argument("--sort", default="relevance", choices=["relevance", "hot", "new", "top", "comments"])
 
     p_post = sub.add_parser("post")
     p_post.add_argument("--subreddit", required=True)
